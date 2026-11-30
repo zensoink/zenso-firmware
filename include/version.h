@@ -1,3 +1,10 @@
 #pragma once
 
+#define ZENSO_STR_HELPER(x) #x
+#define ZENSO_STR(x) ZENSO_STR_HELPER(x)
+
+#ifdef FIRMWARE_VERSION_RAW
+#define FIRMWARE_VERSION ZENSO_STR(FIRMWARE_VERSION_RAW)
+#elif !defined(FIRMWARE_VERSION)
 #define FIRMWARE_VERSION "1.0.0"
+#endif

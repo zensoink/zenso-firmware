@@ -10,6 +10,7 @@
 #include "version.h"
 #include "wifi_manager.h"
 #include "http_client.h"
+#include "ota_manager.h"
 #include "provisioning_screen.h"
 #include "dev_menu.h"
 
@@ -219,6 +220,57 @@ static void display_init_and_draw_no_content() {
   disp->powerOff();
 }
 
+// Attempt OTA update; returns true if skipped (same version), false if failed and display restored.
+// On actual OTA flash success, ota_manager_execute() reboots and never returns.
+static bool handle_ota_directive(const DeviceConfig &config, const String &token, const OtaDirective &directive) {
+  Serial.printf("[Main] OTA directive received! Halting sleep and executing update to v%s...\n",
+                directive.version.c_str());
+  if (ota_manager_execute(config, token, directive)) {
+    return true;
+  }
+  if (LittleFS.exists("/display.raw")) {
+    display_init_and_draw_raw();
+  } else {
+    display_init_and_draw_no_content();
+  }
+  return false;
+}
+
+static FetchResult login_and_check_in(
+  WakeupReason wakeup_reason,
+  DisplayState display_state,
+  DeviceStatus &out_status,
+  bool &out_login_ok,
+  bool &out_has_rep
+) {
+  out_login_ok = false;
+  out_has_rep = false;
+
+  if (!device_login(cfg, device_token)) {
+    Serial.println("[Setup] Device login failed.");
+    return FetchResult::ERROR;
+  }
+  out_login_ok = true;
+
+  String rep_status, rep_error;
+  out_has_rep = ota_manager_has_pending_report(rep_status, rep_error);
+  if (out_has_rep) {
+    Serial.printf("[Setup] Reporting pending OTA status: %s (error: %s)\n",
+                  rep_status.c_str(), rep_error.c_str());
+  }
+
+  Serial.printf("[Setup] Checking in with backend (wakeup=%d, display=%d)...\n",
+                (int)wakeup_reason, (int)display_state);
+  return http_check_in(
+    cfg,
+    device_token,
+    out_status,
+    wakeup_reason,
+    display_state,
+    out_has_rep ? rep_status : "",
+    out_has_rep ? rep_error : ""
+  );
+}
 
 void setup()
 {
@@ -259,6 +311,8 @@ void setup()
   }
 
   Serial.println("LittleFS OK");
+
+  ota_manager_init();
 
   config_load(cfg);
   if (cfg.refresh_rate <= 0) cfg.refresh_rate = DEFAULT_REFRESH_RATE_S;
@@ -321,17 +375,34 @@ void setup()
       }
     }
   } else if (!wifi_connect(cfg)) {
-    if (cfg.device_secret.length() > 0) {
-      Serial.println("Setup: WiFi connection failed for claimed device");
-      handle_offline_backoff(rtc_display_in_deep_sleep && (wakeup_reason == WakeupReason::TIMER));
-    } else {
-      Serial.println("Setup: WiFi connection failed — starting provisioning mode");
-      wifi_start_provisioning(cfg);
-      DeviceIdentity post_identity = identity_load();
-      if (post_identity.hardware_id.length() > 0 && post_identity.device_secret.length() > 0) {
-        cfg.hardware_id = post_identity.hardware_id;
-        cfg.device_secret = post_identity.device_secret;
-        Serial.println("Setup: post-provisioning identity loaded, hardware_id=" + post_identity.hardware_id);
+    bool wifi_ok = false;
+    if (ota_manager_is_pending_verify()) {
+      Serial.println("[Setup] WiFi failed during PENDING_VERIFY! Retrying up to 3 times...");
+      for (uint8_t i = 0; i < 3; i++) {
+        delay(2000);
+        if (wifi_connect(cfg)) {
+          wifi_ok = true;
+          break;
+        }
+      }
+      if (!wifi_ok) {
+        Serial.println("[Setup] WiFi unreachable on new firmware. Triggering rollback!");
+        ota_manager_rollback();
+      }
+    }
+    if (!wifi_ok) {
+      if (cfg.device_secret.length() > 0) {
+        Serial.println("Setup: WiFi connection failed for claimed device");
+        handle_offline_backoff(rtc_display_in_deep_sleep && (wakeup_reason == WakeupReason::TIMER));
+      } else {
+        Serial.println("Setup: WiFi connection failed — starting provisioning mode");
+        wifi_start_provisioning(cfg);
+        DeviceIdentity post_identity = identity_load();
+        if (post_identity.hardware_id.length() > 0 && post_identity.device_secret.length() > 0) {
+          cfg.hardware_id = post_identity.hardware_id;
+          cfg.device_secret = post_identity.device_secret;
+          Serial.println("Setup: post-provisioning identity loaded, hardware_id=" + post_identity.hardware_id);
+        }
       }
     }
   }
@@ -342,6 +413,10 @@ void setup()
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Setup: WiFi lost after connect, reconnecting...");
     if (!wifi_connect(cfg)) {
+      if (ota_manager_is_pending_verify()) {
+        Serial.println("[Setup] WiFi lost during PENDING_VERIFY and reconnect failed. Triggering rollback!");
+        ota_manager_rollback();
+      }
       if (cfg.device_secret.length() > 0) {
         handle_offline_backoff(rtc_display_in_deep_sleep && (wakeup_reason == WakeupReason::TIMER));
       } else {
@@ -351,10 +426,28 @@ void setup()
     }
   }
 
-  // Claimed device check-in and display fetch flow
+  // Claimed device login and check-in flow
   Serial.println("[Setup] Logging in to backend...");
-  if (!device_login(cfg, device_token)) {
-    Serial.println("[Setup] Device login failed.");
+  DeviceStatus status;
+  DisplayState display_state = rtc_display_in_deep_sleep ? DisplayState::DEEP_SLEEP : DisplayState::ACTIVE;
+  bool login_ok = false;
+  bool has_rep = false;
+  FetchResult ci = login_and_check_in(wakeup_reason, display_state, status, login_ok, has_rep);
+
+  if (ci != FetchResult::OK && ota_manager_is_pending_verify()) {
+    Serial.println("[Setup] Verification check-in failed during PENDING_VERIFY! Retrying up to 3 times...");
+    for (uint8_t i = 0; i < 3 && ci != FetchResult::OK; i++) {
+      delay(2000);
+      device_token = "";
+      ci = login_and_check_in(wakeup_reason, display_state, status, login_ok, has_rep);
+    }
+    if (ci != FetchResult::OK) {
+      Serial.println("[Setup] Health verification check-in failed 3 times. Triggering rollback!");
+      ota_manager_rollback();
+    }
+  }
+
+  if (!login_ok) {
     if (cfg.device_secret.length() > 0) {
       handle_offline_backoff(rtc_display_in_deep_sleep && (wakeup_reason == WakeupReason::TIMER));
     } else {
@@ -365,12 +458,6 @@ void setup()
     }
   }
 
-  DeviceStatus status;
-  DisplayState display_state = rtc_display_in_deep_sleep ? DisplayState::DEEP_SLEEP : DisplayState::ACTIVE;
-  Serial.printf("[Setup] Checking in with backend (wakeup=%d, display=%d)...\n",
-                (int)wakeup_reason, (int)display_state);
-  FetchResult ci = http_check_in(cfg, device_token, status, wakeup_reason, display_state);
-
   if (ci == FetchResult::SERVER_ERROR) {
     handle_offline_backoff(rtc_display_in_deep_sleep && (wakeup_reason == WakeupReason::TIMER));
   } else if (ci != FetchResult::OK) {
@@ -380,6 +467,13 @@ void setup()
     }
   } else {
     // FetchResult::OK
+    if (has_rep) {
+      ota_manager_clear_pending_report();
+    }
+    if (ota_manager_is_pending_verify()) {
+      ota_manager_mark_app_valid();
+    }
+
     if (status.refresh_rate > 0 && status.refresh_rate != cfg.refresh_rate) {
       Serial.printf("[Setup] Backend refresh rate update: %d -> %d s\n", cfg.refresh_rate, status.refresh_rate);
       cfg.refresh_rate = status.refresh_rate;
@@ -394,6 +488,13 @@ void setup()
     }
 
     uint32_t sleep_ms = (status.refresh_rate > 0 ? (uint32_t)status.refresh_rate : (uint32_t)cfg.refresh_rate) * 1000UL;
+
+    if (status.has_ota) {
+      if (!handle_ota_directive(cfg, device_token, status.ota)) {
+        rtc_display_in_deep_sleep = false;
+        enter_deep_sleep(sleep_ms, false);
+      }
+    }
 
     // Server-dictated dumb execution
     switch (status.action) {
@@ -481,6 +582,11 @@ void loop()
 
   if (cr == FetchResult::ERROR || cr == FetchResult::SERVER_ERROR) {
     device_token = "";
+    return;
+  }
+
+  if (status.has_ota) {
+    handle_ota_directive(cfg, device_token, status.ota);
     return;
   }
 
